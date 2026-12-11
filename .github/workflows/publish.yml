@@ -1,0 +1,158 @@
+# Builds and deploys the signed Flatpak repository (CheeseHub ADR 0021, docs/guides/linux-distribution.md).
+# Every 6 hours, `cheese flatpak check` compares the newest stable release of each app that has a Flatpak template
+# with the live site's state.json. When they differ (or on a manual run with force), `cheese flatpak build` repackages
+# the release tarballs on an x86_64 and an aarch64 runner, `cheese flatpak publish` merges and signs both, and the site
+# is deployed to GitHub Pages. Then every app is installed from the live site in Fedora.
+name: publish
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even when no app has a new release"
+        type: boolean
+        default: false
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SITE: https://cheesesolutions.github.io/flatpak
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+      - run: dotnet tool restore
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: dotnet cheese flatpak check --site "$SITE" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true' || inputs.force
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+      - run: dotnet tool restore
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which bubblewrap (flatpak-builder's sandbox) needs.
+      - name: Tools
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq && sudo apt-get install -y -qq flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dotnet cheese flatpak build --arch ${{ matrix.arch }} --repo "repo-${{ matrix.arch }}"
+          tar -cf "repo-${{ matrix.arch }}.tar" "repo-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: repo-${{ matrix.arch }}
+          path: repo-${{ matrix.arch }}.tar
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+      - run: dotnet tool restore
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq flatpak ostree gnupg
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: repo-*
+          merge-multiple: true
+      - run: for t in repo-*.tar; do tar -xf "$t"; done
+      # The only job that sees the key. flatpak signs through gpg-agent, so the passphrase is preset there.
+      # GNUPGHOME is a fresh temporary folder, removed at the end of the step.
+      - name: Merge, sign and write the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES_GPG_KEY: ${{ secrets.PACKAGES_GPG_KEY }}
+          PACKAGES_GPG_PASSPHRASE: ${{ secrets.PACKAGES_GPG_PASSPHRASE }}
+        run: |
+          [ -n "$PACKAGES_GPG_KEY" ] && [ -n "$PACKAGES_GPG_PASSPHRASE" ] || { echo "::error::the secrets PACKAGES_GPG_KEY and PACKAGES_GPG_PASSPHRASE must both be set"; exit 1; }
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent; rm -rf "$GNUPGHOME"' EXIT
+          echo allow-preset-passphrase > "$GNUPGHOME/gpg-agent.conf"
+          printf '%s' "$PACKAGES_GPG_PASSPHRASE" > "$GNUPGHOME/pass"
+          printf '%s\n' "$PACKAGES_GPG_KEY" | gpg --batch --pinentry-mode loopback --passphrase-file "$GNUPGHOME/pass" --import
+          for grip in $(gpg --list-secret-keys --with-colons | awk -F: '/^grp/{print $10}'); do
+            /usr/lib/gnupg/gpg-preset-passphrase --preset "$grip" < "$GNUPGHOME/pass"
+          done
+          rm "$GNUPGHOME/pass"
+          fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
+          dotnet cheese flatpak publish --site "$SITE" --key "$fpr" --repo repo-x86_64 --repo repo-aarch64 -o site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  verify:
+    needs: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: fedora:latest
+      options: --privileged
+    steps:
+      - name: Install every app from the live site
+        shell: bash
+        run: |
+          set -euo pipefail
+          dnf -y -q install flatpak jq >/dev/null
+          ids=$(curl -fsSL "$SITE/state.json" >/dev/null && curl -fsSL "$SITE/" | grep -o 'io\.github\.CheeseSolutions\.[A-Za-z0-9]*\.flatpakref' | sort -u | sed 's/\.flatpakref$//')
+          [ -n "$ids" ] || { echo "::error::no .flatpakref on the site"; exit 1; }
+          for id in $ids; do
+            flatpak install --user -y --noninteractive "$SITE/$id.flatpakref"
+            flatpak info --user "$id" | grep -E 'ID:|Version:|Origin:'
+          done
+          # The remote must verify signatures.
+          [ "$(flatpak remotes --user --columns=name,options | awk '$1=="cheesesolutions"' | grep -c no-gpg-verify || true)" = 0 ]
