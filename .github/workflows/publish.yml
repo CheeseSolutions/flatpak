@@ -1,5 +1,6 @@
 # Builds and deploys the signed Flatpak repository (CheeseHub ADR 0021, docs/guides/linux-distribution.md).
-# Every 6 hours, `cheese flatpak check` compares the newest stable release of each app that has a Flatpak template
+# On every stable app release (repository_dispatch, ADR 0026) and every 6 hours,
+# `cheese flatpak check` compares the newest stable release of each app that has a Flatpak template
 # with the live site's state.json. When they differ (or on a manual run with force), `cheese flatpak build` repackages
 # the release tarballs on an x86_64 and an aarch64 runner, `cheese flatpak publish` merges and signs both, and the site
 # is deployed to GitHub Pages. Then every app is installed from the live site in Fedora.
@@ -8,6 +9,9 @@ name: publish
 on:
   schedule:
     - cron: "17 */6 * * *"
+  # A stable app release starts a run at once (CheeseHub ADR 0026); the cron is the backstop.
+  repository_dispatch:
+    types: [app-release]
   workflow_dispatch:
     inputs:
       force:
