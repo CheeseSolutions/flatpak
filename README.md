@@ -21,3 +21,6 @@ manual run with `force` rebuilds every app, which a change to an app's template 
 The manifests are not meant for Flathub.
 
 Secrets: the org secrets `PACKAGES_GPG_KEY` and `PACKAGES_GPG_PASSPHRASE` (limited to `packages` and `flatpak`).
+
+A publish run that fails is retried after 10 and 45 minutes. If it still fails, `publish-watch.yml` opens an issue here, and
+the next successful run closes it (CheeseHub ADR 0028).
