@@ -15,7 +15,9 @@ with the live `state.json`. On a change, `cheese flatpak build` repackages each 
 everything with the suite key (the same as [packages](https://github.com/CheeseSolutions/packages)) and the site is
 deployed. Finally every app is installed from the live site in Fedora.
 
-Nothing here is edited by hand: the site is rebuilt from scratch each time, keeping only the newest version.
+Nothing here is edited by hand. Only apps with a new release are built; the others keep their live build. If an app fails
+to build, its published version stays up, the rest is published, and the run fails at the end (CheeseHub ADR 0027). A
+manual run with `force` rebuilds every app, which a change to an app's template without a release needs.
 The manifests are not meant for Flathub.
 
 Secrets: the org secrets `PACKAGES_GPG_KEY` and `PACKAGES_GPG_PASSPHRASE` (limited to `packages` and `flatpak`).
