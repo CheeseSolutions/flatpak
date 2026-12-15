@@ -2,8 +2,9 @@
 # On every stable app release (repository_dispatch, ADR 0026) and every 6 hours,
 # `cheese flatpak check` compares the newest stable release of each app that has a Flatpak template
 # with the live site's state.json. When they differ (or on a manual run with force), `cheese flatpak build` repackages
-# the release tarballs on an x86_64 and an aarch64 runner, `cheese flatpak publish` merges and signs both, and the site
-# is deployed to GitHub Pages. Then every app is installed from the live site in Fedora.
+# the new release tarballs on an x86_64 and an aarch64 runner, `cheese flatpak publish` merges them with the live builds
+# of the other apps and signs, and the site is deployed to GitHub Pages. Then every app is installed from the live site
+# in Fedora. An app that fails to build keeps its live version, and the last job fails the run (CheeseHub ADR 0027).
 name: publish
 
 on:
@@ -15,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Rebuild even when no app has a new release"
+        description: "Rebuild every app, also those without a new release"
         type: boolean
         default: false
 
@@ -74,8 +75,9 @@ jobs:
       - name: Build
         env:
           GH_TOKEN: ${{ github.token }}
+          ALL: ${{ inputs.force && '--all' || '' }}
         run: |
-          dotnet cheese flatpak build --arch ${{ matrix.arch }} --repo "repo-${{ matrix.arch }}"
+          dotnet cheese flatpak build --site "$SITE" --arch ${{ matrix.arch }} --repo "repo-${{ matrix.arch }}" $ALL
           tar -cf "repo-${{ matrix.arch }}.tar" "repo-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v5
         with:
@@ -87,6 +89,8 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      failures: ${{ steps.failures.outputs.failures }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-dotnet@v6
@@ -120,7 +124,10 @@ jobs:
           done
           rm "$GNUPGHOME/pass"
           fpr="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
-          dotnet cheese flatpak publish --site "$SITE" --key "$fpr" --repo repo-x86_64 --repo repo-aarch64 -o site
+          dotnet cheese flatpak publish --site "$SITE" --key "$fpr" --repo repo-x86_64 --repo repo-aarch64 -o site --failures failures.txt
+      - id: failures
+        run: |
+          { echo 'failures<<END_OF_FAILURES'; cat failures.txt; echo END_OF_FAILURES; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
@@ -160,3 +167,18 @@ jobs:
           done
           # The remote must verify signatures.
           [ "$(flatpak remotes --user --columns=name,options | awk '$1=="cheesesolutions"' | grep -c no-gpg-verify || true)" = 0 ]
+
+  # Last, so that the apps that did build are live before the run fails.
+  complete:
+    needs: [publish, deploy, verify]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every new release was published
+        env:
+          FAILURES: ${{ needs.publish.outputs.failures }}
+        run: |
+          [ -n "$FAILURES" ] || { echo "every app is at its newest release"; exit 0; }
+          while IFS= read -r line; do echo "::error::$line"; done <<< "$FAILURES"
+          exit 1
