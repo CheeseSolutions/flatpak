@@ -1,0 +1,18 @@
+# After every publish run on main: a failed one is retried after 10 and 45 minutes; if it still fails, an issue is opened
+# and assigned to the maintainer. The next successful run closes it (CheeseHub ADR 0028).
+name: publish-watch
+
+on:
+  workflow_run:
+    workflows: [publish]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: write # rerun the failed run
+  checks: read # its error messages
+  issues: write
+
+jobs:
+  watch:
+    uses: CheeseSolutions/CheeseHub/.github/workflows/publish-watch.yml@v0.28.0
