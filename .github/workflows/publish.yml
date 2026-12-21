@@ -33,7 +33,7 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       changed: ${{ steps.check.outputs.changed }}
@@ -87,7 +87,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     outputs:
       failures: ${{ steps.failures.outputs.failures }}
@@ -134,7 +134,7 @@ jobs:
 
   deploy:
     needs: publish
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       pages: write
@@ -148,7 +148,7 @@ jobs:
 
   verify:
     needs: deploy
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     container:
       image: fedora:latest
@@ -172,7 +172,7 @@ jobs:
   complete:
     needs: [publish, deploy, verify]
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Every new release was published
